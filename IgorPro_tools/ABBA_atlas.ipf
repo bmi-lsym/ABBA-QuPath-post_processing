@@ -1,7 +1,6 @@
 #pragma TextEncoding = "Windows-1252"
 #pragma rtGlobals=3		// Use modern global access method and strict wave access.
 
-
 Menu "ABBA/QuPath post-analysis" 
 
 	"Start GUI", /Q, ABBA_processing_GUI_main()
@@ -997,11 +996,11 @@ Function UserMainChoice(ctrlName) : ButtonControl
       
    elseif (stringmatch(ctrlName,"button1"))
     DoWindow/K tmp_PauseforChoosing
-    ABBA_processing_GUI_doone()
+    ABBA_process_GUI_doone_disp()
     
    elseif (stringmatch(ctrlName,"button2"))
     DoWindow/K tmp_PauseforChoosing
-    ABBA_processing_GUI_domany()
+    ABBA_process_GUI_domany_disp()
    
    elseif (stringmatch(ctrlName,"button0k"))
     
@@ -1369,6 +1368,9 @@ endfor
 
 
 SetDataFolder $"root:"
+
+ABBA_LoadChannelMeanData(top_node, filepath, prefix, suffix)
+
 
 
 KillPath/Z pth
@@ -2648,3 +2650,1040 @@ Function/T MakePython_list_of_str(values_wave, first_N)
   return s
 
 end
+
+
+
+
+
+
+
+
+//-------------------------------------
+//-------------------------------------
+//Update to the ABBA_QuPath pipeline version 3. 
+//The code below was written by moonshot/Kimi-K3.1-Pro LLM hosted on RCP, EPFL
+//These functions constitute a patch to the previous code (above) that extends functionality
+//to analysis of mean intensities of the brain-region ROIs for dynamically defined number of color channels 
+//-------------------------------------
+//-------------------------------------
+
+
+// ABBA_channel_means.ipf
+// Channel-mean extension for ABBA_atlas.ipf, compatible with Igor Pro 7.08.
+// See INSTALL_ABBA_channel_means.txt for the three edits required in ABBA_atlas.ipf.
+
+Function/T ABBA_ChannelStemFromTag(tag)
+	String tag
+
+	// Supports both _Mean_Channel_1.csv and _Mean_01_Channel_1.csv.
+	String first = StringFromList(0, tag, "_")
+	Variable number = str2num(first)
+	if (ItemsInList(tag, "_") > 1 && numtype(number) == 0)
+		if (number >= 0 && floor(number) == number && strlen(first) <= 3)
+			return tag[strlen(first)+1, strlen(tag)-1]
+		endif
+	endif
+	return tag
+End
+
+Function/T ABBA_ChannelIDFromStem(stem)
+	String stem
+
+	String clean = stem
+
+	// Strip optional fluorescence prefix only when it is at the beginning.
+	if (strlen(clean) >= 4 && CmpStr(clean[0,3], "_FL_") == 0)
+		if (strlen(clean) > 4)
+			clean = clean[4,strlen(clean)-1]
+		else
+			clean = ""
+		endif
+	elseif (strlen(clean) >= 3 && CmpStr(clean[0,2], "FL_") == 0)
+		if (strlen(clean) > 3)
+			clean = clean[3,strlen(clean)-1]
+		else
+			clean = ""
+		endif
+	endif
+
+	// Shorten the Igor-safe identifier.
+	clean = ReplaceString("_", clean, "")
+	clean = ReplaceString(" ", clean, "")
+
+	if (strlen(clean) == 0)
+		clean = "Ch"
+	endif
+
+	clean = CleanupName(clean, 0)
+
+	// Leave room for collision suffixes and index-wave suffixes.
+	if (strlen(clean) > 16)
+		clean = clean[0,15]
+	endif
+
+	return clean
+End
+
+
+Function/T ABBA_ChannelIndexFolder(dataset_ID)
+	String dataset_ID
+
+	return "root:" + dataset_ID + ":channel_info"
+End
+
+
+Function/T ABBA_ChannelIndexName(side, channel_ID)
+	String side, channel_ID
+
+	if (CmpStr(side, "right") == 0)
+		return "R_" + channel_ID
+	endif
+	return "L_" + channel_ID
+End
+
+
+Function/T ABBA_ChannelIndexBase(dataset_ID, side, channel_ID)
+	String dataset_ID, side, channel_ID
+
+	return ABBA_ChannelIndexFolder(dataset_ID) + ":" + \
+		ABBA_ChannelIndexName(side, channel_ID)
+End
+
+
+
+Function ABBA_BuildChIdxFromLegacy(top_node, side, channel_ID)
+	String top_node, side, channel_ID
+
+	// This is the acronym index already used successfully by the
+	// legacy detections/density workflow.
+	String legacyBase = "root:Dataset_acronyms:" + top_node + "_" + side + "_all"
+
+	String totalPath = "root:" + top_node + ":" + side + ":total_channel_mean:" + channel_ID
+
+	String outputBase = ABBA_ChannelIndexBase(	top_node, side, channel_ID)
+
+	if (!WaveExists($(legacyBase + "_waves")) || !WaveExists($(legacyBase + "_acronyms")))
+
+		printf "No legacy acronym index found for %s, %s side.\r", top_node, side
+		return 0
+	endif
+
+	if (!DataFolderExists(totalPath))
+		printf "No channel-mean summary folder found: %s\r", totalPath
+		return 0
+	endif
+
+	Wave/T sourceWaves = $(legacyBase + "_waves")
+	Wave/T sourceAcros = $(legacyBase + "_acronyms")
+
+	Make/T/O/N=0 $(outputBase + "_waves")
+	Make/T/O/N=0 $(outputBase + "_acronyms")
+
+	Wave/T outputWaves = $(outputBase + "_waves")
+	Wave/T outputAcros = $(outputBase + "_acronyms")
+
+	Variable i
+	Variable count = 0
+
+	for (i=0; i<numpnts(sourceWaves); i+=1)
+
+		// Retain only regions for which this channel actually has
+		// a regional summary wave.
+		if (WaveExists($(totalPath + ":" + sourceWaves[i])))
+
+			InsertPoints count, 1, outputWaves, outputAcros
+
+			outputWaves[count] = sourceWaves[i]
+			outputAcros[count] = sourceAcros[i]
+
+			count += 1
+		endif
+	endfor
+
+	printf "Channel %s, %s side: indexed %d regional wave(s).\r", channel_ID, side, count
+
+	return count
+End
+
+
+
+Function/T ABBA_GetGlobalChannelList()
+	String result = ""
+	Variable i, j
+	String dataset_ID, infoPath
+	SVAR dataset_list = root:gDatasetList
+
+	for (i=0; i<ItemsInList(dataset_list, ";"); i+=1)
+		dataset_ID = StringFromList(i, dataset_list, ";")
+		infoPath = "root:" + dataset_ID + ":channel_info"
+		if (DataFolderExists(infoPath))
+			Wave/T ids = $(infoPath + ":channel_ids")
+			for (j=0; j<numpnts(ids); j+=1)
+				if (WhichListItem(ids[j], result, ";") == -1)
+					result += ids[j] + ";"
+				endif
+			endfor
+		endif
+	endfor
+	return result
+End
+
+Function ABBA_DatasetHasChannel(dataset_ID, channel_ID)
+	String dataset_ID, channel_ID
+
+	String infoPath = "root:" + dataset_ID + ":channel_info"
+	Variable i
+	if (!DataFolderExists(infoPath))
+		return 0
+	endif
+	Wave/T ids = $(infoPath + ":channel_ids")
+	for (i=0; i<numpnts(ids); i+=1)
+		if (CmpStr(ids[i], channel_ID) == 0)
+			return 1
+		endif
+	endfor
+	return 0
+End
+
+Function/T ABBA_FilterDatasetsForChannel(mouse_list, channel_ID)
+	String mouse_list, channel_ID
+
+	String result = "", mouse
+	Variable i
+	for (i=0; i<ItemsInList(mouse_list, ";"); i+=1)
+		mouse = StringFromList(i, mouse_list, ";")
+		if (ABBA_DatasetHasChannel(mouse, channel_ID))
+			result += mouse + ";"
+		endif
+	endfor
+	return result
+End
+
+Function/T ABBA_GetChannelLabel(dataset_ID, channel_ID)
+	String dataset_ID, channel_ID
+
+	String infoPath = "root:" + dataset_ID + ":channel_info"
+	Variable i
+	if (DataFolderExists(infoPath))
+		Wave/T ids = $(infoPath + ":channel_ids")
+		Wave/T labels = $(infoPath + ":channel_labels")
+		for (i=0; i<numpnts(ids); i+=1)
+			if (CmpStr(ids[i], channel_ID) == 0)
+				return labels[i]
+			endif
+		endfor
+	endif
+	return channel_ID + ": Mean"
+End
+
+Function/T ABBA_GetAreaListForChannels()
+	DFREF saveDFR = GetDataFolderDFR()
+	SetDataFolder root:Brain_Areas
+	String areas = WaveList("*_acronyms", ";", "TEXT:1")
+	SetDataFolder saveDFR
+	return ReplaceString("_acronyms", areas, "")
+End
+
+
+Function ABBA_LoadOneChannelCSV(top_node, side, channel_ID, filename)
+	String top_node, side, channel_ID, filename
+
+	DFREF saveDFR = GetDataFolderDFR()
+
+	String channelPath = "root:" + top_node + ":" + side + 	":channel_mean:" + channel_ID
+
+	String totalPath = "root:" + top_node + ":" + side + ":total_channel_mean:" + channel_ID
+
+	String waves, s1, sourcePath, targetPath
+	Variable i, j, N
+	Variable made = 0
+	Variable avgValue, nPoints
+
+	SetDataFolder $channelPath
+
+	LoadWave/J/P=ABBA_mean_path/W/A/Q/O filename
+
+	Wave/Z AP_coord = $"AP_coord_mm"
+	if (!WaveExists(AP_coord))
+		printf "Channel-mean file %s does not contain AP_coord_mm.\r", filename
+		SetDataFolder saveDFR
+		return 0
+	endif
+
+	// Create all output folders explicitly.
+	NewDataFolder/O $(channelPath + ":dropped_nan")
+	NewDataFolder/O $totalPath
+	NewDataFolder/O $(totalPath + ":N_waves")
+
+	waves = WaveList("*", ";", "")
+	N = ItemsInList(waves, ";")
+
+	for (i=0; i<N; i+=1)
+		s1 = StringFromList(i, waves, ";")
+
+		if (stringmatch(s1, "AP_coord_mm") || stringmatch(s1, "XWave"))
+			continue
+		endif
+
+		sourcePath = channelPath + ":" + s1
+		targetPath = channelPath + ":dropped_nan:" + s1
+
+		Wave source = $sourcePath
+
+		// Keep the same AP sorting behavior as the legacy loader.
+		Sort AP_coord, source
+
+		// Duplicate using a complete destination path.
+		Duplicate/O source, $targetPath
+		Wave target = $targetPath
+
+		// Remove NaN points directly.
+		for (j=0; j<numpnts(target); j+=1)
+			if (numtype(target[j]) == 2)
+				DeletePoints j, 1, target
+				j -= 1
+			endif
+		endfor
+
+		if (numpnts(target) == 0)
+			continue
+		endif
+
+		// Create the one-point regional summary.
+		WaveStats/Q target
+		avgValue = V_avg
+		nPoints = V_npnts
+
+		Make/O/D/N=1 $(totalPath + ":" + s1)
+		Wave total = $(totalPath + ":" + s1)
+		total[0] = avgValue
+
+		Make/O/D/N=1 $(totalPath + ":N_waves:" + s1)
+		Wave nWave = $(totalPath + ":N_waves:" + s1)
+		nWave[0] = nPoints
+
+		made += 1
+	endfor
+
+	Sort AP_coord, AP_coord
+
+	printf "Channel %s, %s side: created %d regional summary wave(s).\r", channel_ID, side, made
+
+	// Build the short channel-specific acronym index using the
+	// known-good legacy acronym mapping.
+	ABBA_BuildChIdxFromLegacy( top_node, side, channel_ID)
+
+	SetDataFolder saveDFR
+	return 1
+End
+
+
+
+
+
+Function ABBA_LoadChannelMeanData(top_node, filepath, prefix, suffix)
+	String top_node, filepath, prefix, suffix
+
+	DFREF saveDFR = GetDataFolderDFR()
+	String infoPath = "root:" + top_node + ":channel_info"
+	String file_list, filename, base, tag, stem, id, baseID, side
+	Variable i, j, k, row, suffixNumber, Nfiles, Nchannels
+
+	// Remove stale channel data when a dataset is reloaded.
+	if (DataFolderExists("root:Dataset_acronyms"))
+		SetDataFolder root:Dataset_acronyms
+		String oldIndices = WaveList(top_node + "_*_mean_*", ";", "TEXT:1")
+		Variable oldN = ItemsInList(oldIndices, ";")
+		Variable oldI
+		for (oldI=0; oldI<oldN; oldI+=1)
+			KillWaves/Z $(StringFromList(oldI, oldIndices, ";"))
+		endfor
+		SetDataFolder saveDFR
+	endif
+	KillDataFolder/Z $("root:" + top_node + ":left:channel_mean")
+	KillDataFolder/Z $("root:" + top_node + ":right:channel_mean")
+	KillDataFolder/Z $("root:" + top_node + ":left:total_channel_mean")
+	KillDataFolder/Z $("root:" + top_node + ":right:total_channel_mean")
+
+	KillDataFolder/Z $infoPath
+   NewDataFolder/O/S $infoPath
+
+	Make/T/O/N=0 channel_ids, channel_labels, channel_stems
+	Make/T/O/N=0 channel_tags_right, channel_tags_left
+	Wave/T ids = channel_ids
+	Wave/T labels = channel_labels
+	Wave/T stems = channel_stems
+	Wave/T tagsR = channel_tags_right
+	Wave/T tagsL = channel_tags_left
+
+	NewPath/O/Q/Z ABBA_mean_path filepath
+	file_list = IndexedFile(ABBA_mean_path, -1, ".csv")
+
+	for (j=0; j<2; j+=1)
+		side = StringFromList(j, "right;left", ";")
+		base = prefix + side + "_data_vsAP_" + suffix + "_Mean_"
+		Nfiles = ItemsInList(file_list, ";")
+		for (k=0; k<Nfiles; k+=1)
+			filename = StringFromList(k, file_list, ";")
+			if (strlen(filename) <= strlen(base)+4)
+				continue
+			endif
+			if (CmpStr(filename[0, strlen(base)-1], base) != 0)
+				continue
+			endif
+
+			tag = filename[strlen(base), strlen(filename)-5]
+			stem = ABBA_ChannelStemFromTag(tag)
+			id = ABBA_ChannelIDFromStem(stem)
+
+			// The same stem on the other side is the same channel.
+			row = -1
+			for (i=0; i<numpnts(ids); i+=1)
+				if (CmpStr(stems[i], stem) == 0)
+					row = i
+					id = ids[i]
+					break
+				endif
+			endfor
+
+			if (row < 0)
+				// Resolve collisions caused by Igor-name sanitization.
+				baseID = id
+				suffixNumber = 2
+				do
+					FindValue/TEXT=(id)/TXOP=4/Z ids
+					if (V_value == -1)
+						break
+					endif
+					id = baseID + "_" + num2str(suffixNumber)
+					suffixNumber += 1
+				while (1)
+
+				row = numpnts(ids)
+				InsertPoints row, 1, ids, labels, stems, tagsR, tagsL
+				ids[row] = id
+				labels[row] = ReplaceString("_", stem, " ") + ": Mean"
+				stems[row] = stem
+				tagsR[row] = ""
+				tagsL[row] = ""
+			endif
+
+			if (j == 0)
+				tagsR[row] = tag
+			else
+				tagsL[row] = tag
+			endif
+		endfor
+	endfor
+
+	if (numpnts(ids) > 1)
+		Sort/A ids, ids, labels, stems, tagsR, tagsL
+	endif
+
+	Nchannels = numpnts(ids)
+	for (i=0; i<Nchannels; i+=1)
+		for (j=0; j<2; j+=1)
+			side = StringFromList(j, "right;left", ";")
+			String sideBase = "root:" + top_node + ":" + side
+			NewDataFolder/O $(sideBase + ":channel_mean")
+			NewDataFolder/O $(sideBase + ":total_channel_mean")
+			NewDataFolder/O $(sideBase + ":channel_mean:" + ids[i])
+			NewDataFolder/O $(sideBase + ":channel_mean:" + ids[i] + ":dropped_nan")
+			NewDataFolder/O $(sideBase + ":total_channel_mean:" + ids[i])
+
+			if (j == 0)
+				tag = tagsR[i]
+			else
+				tag = tagsL[i]
+			endif
+			if (strlen(tag) == 0)
+				continue
+			endif
+
+			filename = prefix + side + "_data_vsAP_" + suffix + "_Mean_" + tag + ".csv"
+			GetFileFolderInfo/Q/Z=1/P=ABBA_mean_path filename
+			if (V_flag == 0 && V_isFile)
+				ABBA_LoadOneChannelCSV(top_node, side, ids[i], filename)
+			else
+				printf "Channel-mean file not found: %s\r", filename
+			endif
+		endfor
+	endfor
+
+	printf "Loaded metadata for %d mean channel ROI measurement(s) in dataset %s.\r", Nchannels, top_node
+	KillPath/Z ABBA_mean_path
+	SetDataFolder saveDFR
+	return Nchannels
+End
+
+// Process and plot one loaded channel dataset, or an averaged channel dataset.
+// average_mode=0: individual dataset; average_mode=1: averaged dataset.
+Function ABBA_ProcessChannelDataset(dataset_ID, channel_ID, brain_area, sort_By, plot_N, layout_name, average_mode, mouse_list)
+	String dataset_ID, channel_ID, brain_area, sort_By, layout_name, mouse_list
+	Variable plot_N, average_mode
+
+	String idxL = ABBA_ChannelIndexBase(dataset_ID, "left", channel_ID)
+   String idxR = ABBA_ChannelIndexBase(dataset_ID, "right", channel_ID)
+
+	if (!WaveExists($(idxL + "_acronyms")) || !WaveExists($(idxL + "_waves")))
+		DoAlert/T="Channel means" 0, "No left-side channel-mean index is available for " + dataset_ID + "."
+		return 0
+	endif
+	if (!WaveExists($(idxR + "_acronyms")) || !WaveExists($(idxR + "_waves")))
+		DoAlert/T="Channel means" 0, "No right-side channel-mean index is available for " + dataset_ID + "."
+		return 0
+	endif
+
+	Wave/T atlas_acros = $"root:Atlas_DB:atlas_acronyms"
+	Wave/T atlas_names = $"root:Atlas_DB:atlas_names"
+	Wave/T acros = $("root:Brain_Areas:" + brain_area + "_acronyms")
+	Wave/T dataset_acros_left = $(idxL + "_acronyms")
+	Wave/T dataset_waves_left = $(idxL + "_waves")
+	Wave/T dataset_acros_right = $(idxR + "_acronyms")
+	Wave/T dataset_waves_right = $(idxR + "_waves")
+
+	String totalL = "root:" + dataset_ID + ":left:total_channel_mean:" + channel_ID + ":"
+	String totalR = "root:" + dataset_ID + ":right:total_channel_mean:" + channel_ID + ":"
+	String resFolder = "root:" + dataset_ID + ":res:Mean_" + channel_ID
+	NewDataFolder/O/S $resFolder
+	
+	String commonPath = resFolder + ":common_acros"
+
+   Variable nCommon = ABBA_MakeCommonChannelAcronyms(acros, dataset_acros_left, dataset_waves_left, dataset_acros_right, dataset_waves_right, totalL, totalR, commonPath )
+
+   if (nCommon == 0)
+	  DoAlert/T="Channel means" 0, \
+	    	"No regions with bilateral channel-mean data were found."
+	  SetDataFolder root:
+	  return 0
+   endif
+
+   Wave/T commonAcros = $commonPath
+
+
+	String resL = resFolder + ":mean_left_" + brain_area
+	String resR = resFolder + ":mean_right_" + brain_area
+	String resAPL = resFolder + ":meanAP_left_" + brain_area
+	String resAPR = resFolder + ":meanAP_right_" + brain_area
+	String channelLabel = ABBA_GetChannelLabel(dataset_ID, channel_ID)
+	
+	Variable channelNumber = WhichListItem(channel_ID, ABBA_GetGlobalChannelList(), ";")
+   String channelShort = "ChX"
+    if (channelNumber >= 0)
+	   channelShort = "Ch" + num2str(channelNumber)
+    endif
+
+	
+	String axisLabel = "mean intensity (a.u.)"
+	String graphBar = dataset_ID + "_" + brain_area + "_totmean_" + channelShort//channel_ID
+	String graphL = dataset_ID + "_" + brain_area + "_APlmean_" + channelShort//channel_ID
+	String graphR = dataset_ID + "_" + brain_area + "_APrmean_" + channelShort//channel_ID
+	String graphs_left, graphs_right
+	Variable layoutExisted = 1, i, topL, topR
+
+	if (strlen(WinList(layout_name, ";", "WIN:4")) == 0)
+		NewLayout as "Channel means for " + dataset_ID
+		DoWindow/C $layout_name
+		layoutExisted = 0
+	endif
+
+	if (CmpStr(sort_By, "left") == 0)
+		//Process_acronyms_list(acros, dataset_acros_left, dataset_waves_left, totalL, atlas_acros, atlas_names, 1, resL)
+		Process_acronyms_list(commonAcros, dataset_acros_left, dataset_waves_left, totalL, atlas_acros, atlas_names, 1, resL)
+		Process_acronyms_list($(resL + "_acros"), dataset_acros_right, dataset_waves_right, totalR, atlas_acros, atlas_names, 0, resR)
+	else
+		//Process_acronyms_list(acros, dataset_acros_right, dataset_waves_right, totalR, atlas_acros, atlas_names, 1, resR)
+		Process_acronyms_list(commonAcros, dataset_acros_right, dataset_waves_right, totalR, atlas_acros, atlas_names, 1, resR)
+		Process_acronyms_list($(resR + "_acros"), dataset_acros_left, dataset_waves_left, totalL, atlas_acros, atlas_names, 0, resL)
+	endif
+
+	Wave valsL = $(resL + "_sortvals")
+	Wave valsR = $(resR + "_sortvals")
+	if (numpnts(valsL) == 0 || numpnts(valsR) == 0)
+		DoAlert/T="Channel means" 0, "No matched regional channel-mean data were found."
+		return 0
+	endif
+	if (numpnts(valsL) != numpnts(valsR))
+		DoAlert/T="Channel means" 0, "Left and right regional lists do not match for this channel."
+		return 0
+	endif
+
+	if (average_mode)
+		if (CmpStr(sort_By, "left") == 0)
+			MakeBarGraph_average($(resL + "_sortvals"), $(resR + "_sortvals"), $(resL + "_labels"), $(resL + "_label_locs"), graphBar, axisLabel)
+		else
+			MakeBarGraph_average($(resL + "_sortvals"), $(resR + "_sortvals"), $(resR + "_labels"), $(resR + "_label_locs"), graphBar, axisLabel)
+		endif
+	else
+		if (CmpStr(sort_By, "left") == 0)
+			MakeBarGraph($(resL + "_sortvals"), $(resR + "_sortvals"), $(resL + "_labels"), $(resL + "_label_locs"), graphBar, axisLabel)
+		else
+			MakeBarGraph($(resL + "_sortvals"), $(resR + "_sortvals"), $(resR + "_labels"), $(resR + "_label_locs"), graphBar, axisLabel)
+		endif
+	endif
+
+	DoWindow/F $layout_name
+	if (layoutExisted)
+		LayoutPageAction appendPage
+	endif
+	AppendLayoutObject/F=0/T=1/R=(45,78,570,540) Graph $graphBar
+	SetDrawLayer UserFront
+	SetDrawEnv fsize=14
+	if (average_mode)
+		DrawText 29.25,60.75,"AVERAGE of " + mouse_list
+	else
+		DrawText 29.25,60.75,"Data for " + dataset_ID
+	endif
+	SetDrawEnv fsize=14
+	DrawText 75,75,brain_area + ": " + channelLabel
+	DoWindow/HIDE=1 $graphBar
+
+	Duplicate/O $(resL + "_wavelist") $(resAPL + "_wavelist")
+	Duplicate/O $(resR + "_wavelist") $(resAPR + "_wavelist")
+	Wave/T apL = $(resAPL + "_wavelist")
+	Wave/T apR = $(resAPR + "_wavelist")
+	apL = ReplaceString("total_channel_mean", apL[p], "channel_mean")
+	apR = ReplaceString("total_channel_mean", apR[p], "channel_mean")
+	topL = min(plot_N, numpnts(apL))
+	topR = min(plot_N, numpnts(apR))
+
+	if (average_mode)
+		if (topL > 0)
+			graphs_left = MakeAPGraph_averageAPs(acros, mouse_list, apL, topL, graphL, 1, "\\Z08" + axisLabel, "(65535,0,0)", same_max_axis=1)
+		else
+			graphs_left = ""
+		endif
+		if (topR > 0)
+			graphs_right = MakeAPGraph_averageAPs(acros, mouse_list, apR, topR, graphR, 1, "\\Z08" + axisLabel, "(0,0,65535)", same_max_axis=1)
+		else
+			graphs_right = ""
+		endif
+
+		DoWindow/F $layout_name
+		LayoutPageAction appendPage
+		for (i=0; i<ItemsInList(graphs_left, ";"); i+=1)
+			AppendLayoutObject/T=1/F=0 Graph $(StringFromList(i, graphs_left, ";"))
+			DoWindow/HIDE=1 $(StringFromList(i, graphs_left, ";"))
+		endfor
+		for (i=0; i<ItemsInList(graphs_right, ";"); i+=1)
+			AppendLayoutObject/T=1/F=0 Graph $(StringFromList(i, graphs_right, ";"))
+			DoWindow/HIDE=1 $(StringFromList(i, graphs_right, ";"))
+		endfor
+		Execute "Tile/O=1"
+		SetDrawEnv fsize=14
+		DrawText 100,762.75,brain_area + " areas: " + channelLabel
+	else
+		if (topL > 0)
+			MakeAPGraph_uniqueAPs(acros, apL, topL, graphL, axisLabel, "(65535,0,0)")
+		endif
+		if (topR > 0)
+			MakeAPGraph_uniqueAPs(acros, apR, topR, graphR, axisLabel, "(0,0,65535)")
+		endif
+		DoWindow/F $layout_name
+		if (topL > 0)
+			AppendLayoutObject/F=0/T=1/R=(42,587,288,770) Graph $graphL
+		endif
+		if (topR > 0)
+			AppendLayoutObject/F=0/T=1/R=(303,583,564,771) Graph $graphR
+		endif
+		SetDrawLayer UserFront
+		SetDrawEnv fsize=14
+		DrawText 84,582,brain_area + " areas: spatial distribution of " + channelLabel
+		if (topL > 0)
+			DoWindow/HIDE=1 $graphL
+		endif
+		if (topR > 0)
+			DoWindow/HIDE=1 $graphR
+		endif
+	endif
+
+	SetDataFolder root:
+	return 1
+End
+
+Function ABBA_ChannelSideHasAnyData(mouse_list, channel_ID, side, acronyms)
+	String mouse_list, channel_ID, side
+	Wave/T acronyms
+
+	Variable i, j
+	String mouse, idxPath
+	for (i=0; i<ItemsInList(mouse_list, ";"); i+=1)
+		mouse = StringFromList(i, mouse_list, ";")
+		//idxPath = "root:Dataset_acronyms:" + mouse + "_" + side + "_mean_" + channel_ID + "_acronyms"
+		idxPath = ABBA_ChannelIndexBase(mouse, side, channel_ID) + "_acronyms"
+		if (!WaveExists($idxPath))
+			continue
+		endif
+		Wave/T datasetAcros = $idxPath
+		for (j=0; j<numpnts(acronyms); j+=1)
+			FindValue/TEXT=(acronyms[j])/TXOP=4/Z datasetAcros
+			if (V_value != -1)
+				return 1
+			endif
+		endfor
+	endfor
+	return 0
+End
+// Average one channel across the supplied datasets. The input list should
+// normally be pre-filtered with ABBA_FilterDatasetsForChannel().
+Function ABBA_AverageChannelAcrossMice(mouse_list, channel_ID, acronyms, result)
+	String mouse_list, channel_ID, result
+	Wave/T acronyms
+
+	Variable j
+	String side, outputFolder, idxBase, firstMouse, label
+	if (!ABBA_ChannelSideHasAnyData(mouse_list, channel_ID, "right", acronyms) || !ABBA_ChannelSideHasAnyData(mouse_list, channel_ID, "left", acronyms))
+		DoAlert/T="Channel means" 0, "No usable bilateral channel-mean data were found for the selected brain area."
+		return 0
+	endif
+	SetDataFolder root:
+	KillDataFolder/Z $("root:" + result)
+	NewDataFolder/O/S $result
+   NewDataFolder/O res
+   NewDataFolder/O channel_info
+
+	for (j=0; j<2; j+=1)
+		side = StringFromList(j, "right;left", ";")
+		NewDataFolder/O $("root:" + result + ":" + side)
+
+		NewDataFolder/O $("root:" + result + ":" + side + ":total_channel_mean")
+		outputFolder = "root:" + result + ":" + side + ":total_channel_mean:" + channel_ID
+		NewDataFolder/O/S $outputFolder
+		//idxBase = "root:Dataset_acronyms:" + result + "_" + side + "_mean_" + channel_ID
+		idxBase = ABBA_ChannelIndexBase(result, side, channel_ID)
+
+		do_average(mouse_list, acronyms, side + ":total_channel_mean:" + channel_ID, idxBase + "_acronyms", idxBase + "_waves")
+
+		NewDataFolder/O $("root:" + result + ":" + side + ":channel_mean")
+		outputFolder = "root:" + result + ":" + side + ":channel_mean:" + channel_ID
+		NewDataFolder/O/S $outputFolder
+		do_average_APtraces(mouse_list, acronyms, side + ":channel_mean:" + channel_ID)
+
+		// As in the legacy Average_across_mice(), averaging areas creates the
+		// side-level AP_coordinates/AP_sem_waves used by the AP plot helper.
+		NewDataFolder/O/S $("root:" + result + ":" + side + ":areas")
+		do_average_APtraces(mouse_list, acronyms, side + ":areas", ignore_class_subfolder=1)
+	endfor
+
+	// Metadata make the averaged dataset visible to the channel GUI.
+	firstMouse = StringFromList(0, mouse_list, ";")
+	label = ABBA_GetChannelLabel(firstMouse, channel_ID)
+	NewDataFolder/O/S $("root:" + result + ":channel_info")
+	Make/T/O/N=1 channel_ids, channel_labels, channel_stems
+	Make/T/O/N=1 channel_tags_right, channel_tags_left
+	Wave/T ids = channel_ids
+	Wave/T labels = channel_labels
+	Wave/T stems = channel_stems
+	Wave/T tagsR = channel_tags_right
+	Wave/T tagsL = channel_tags_left
+	ids[0] = channel_ID
+	labels[0] = label
+	stems[0] = channel_ID
+	tagsR[0] = ""
+	tagsL[0] = ""
+
+	SetDataFolder root:
+	return 1
+End
+
+Function ABBA_process_GUI_doone_channel()
+	SetDataFolder root:
+	NVAR cancel_flag = gCancelFlag
+	SVAR dataset_list = gDatasetList
+
+	if (ItemsInList(dataset_list, ";") == 0)
+		DoAlert/T="Warning" 0, "There are no loaded datasets!"
+		ABBA_processing_GUI_main()
+		return 0
+	endif
+
+	String channels = ABBA_GetGlobalChannelList()
+	if (ItemsInList(channels, ";") == 0)
+		DoAlert/T="Channel means" 0, "No channel-mean data are loaded."
+		ABBA_processing_GUI_main()
+		return 0
+	endif
+
+	String brain_areas = ABBA_GetAreaListForChannels()
+	if (ItemsInList(brain_areas, ";") == 0)
+		DoAlert/T="Warning" 0, "There are no brain-area acronym lists."
+		ABBA_processing_GUI_main()
+		return 0
+	endif
+
+	String dataset_ID = StringFromList(0, dataset_list, ";")
+	String channel_ID = StringFromList(0, channels, ";")
+	String brain_area = StringFromList(0, brain_areas, ";")
+	String sort_By = "left"
+	String layout_name = "Layout_mean"
+	Variable plot_N = 10
+
+	Prompt dataset_ID, "Choose the dataset", popup, dataset_list
+	Prompt channel_ID, "Choose the measurement channel", popup, channels
+	Prompt brain_area, "Choose the brain area", popup, brain_areas
+	Prompt sort_By, "Master sorting by which side?", popup, "left;right"
+	Prompt plot_N, "How many top AP traces to plot?"
+	Prompt layout_name, "Layout for channel-mean results"
+	DoPrompt "Channel-mean analysis of one dataset", dataset_ID, channel_ID, brain_area, sort_By, plot_N, layout_name
+	cancel_flag = V_flag
+
+	if (cancel_flag == 0)
+		ABBA_ProcessChannelDataset(dataset_ID, channel_ID, brain_area, sort_By, plot_N, layout_name, 0, "")
+	endif
+	ABBA_processing_GUI_main()
+	return 1
+End
+
+Function ABBA_process_GUI_domany_channel()
+	SetDataFolder root:
+	NVAR cancel_flag = gCancelFlag
+	SVAR dataset_list = gDatasetList
+
+	if (ItemsInList(dataset_list, ";") == 0)
+		DoAlert/T="Warning" 0, "There are no loaded datasets!"
+		ABBA_processing_GUI_main()
+		return 0
+	endif
+
+	String channels = ABBA_GetGlobalChannelList()
+	if (ItemsInList(channels, ";") == 0)
+		DoAlert/T="Channel means" 0, "No channel-mean data are loaded."
+		ABBA_processing_GUI_main()
+		return 0
+	endif
+
+	String brain_areas = ABBA_GetAreaListForChannels()
+	if (ItemsInList(brain_areas, ";") == 0)
+		DoAlert/T="Warning" 0, "There are no brain-area acronym lists."
+		ABBA_processing_GUI_main()
+		return 0
+	endif
+	
+ 	SVAR datasetIDlist=gdatasetIDlist
+   if(SVAR_Exists(datasetIDlist)!=1)
+	  String/G gdatasetIDlist=dataset_list
+	  SVAR datasetIDlist=gdatasetIDlist
+   endif
+
+	String dataset_IDlist = datasetIDlist
+	String channel_ID = StringFromList(0, channels, ";")
+	String brain_area = StringFromList(0, brain_areas, ";")
+	String av_prefix = "avmean"
+	String sort_By = "left"
+	String layout_name = "LayoutAverages_mean"
+	Variable plot_N = 10
+
+	Prompt dataset_IDlist, "Semicolon-separated datasets to average"
+	Prompt channel_ID, "Choose the measurement channel", popup, channels
+	Prompt brain_area, "Choose the brain area", popup, brain_areas
+	Prompt av_prefix, "Prefix for the average dataset"
+	Prompt sort_By, "Master sorting by which side?", popup, "left;right"
+	Prompt plot_N, "How many top AP traces to plot?"
+	Prompt layout_name, "Layout for averaged channel-mean results"
+	DoPrompt "Average channel means across datasets", dataset_IDlist, channel_ID, brain_area, av_prefix, sort_By, plot_N, layout_name
+	cancel_flag = V_flag
+	
+	datasetIDlist=dataset_IDlist
+
+	if (cancel_flag == 0)
+		String usable_list = ABBA_FilterDatasetsForChannel(dataset_IDlist, channel_ID)
+		Variable Nrequested = ItemsInList(dataset_IDlist, ";")
+		Variable Nusable = ItemsInList(usable_list, ";")
+		if (Nusable == 0)
+			DoAlert/T="Channel means" 0, "None of the selected datasets contains " + channel_ID + "."
+			ABBA_processing_GUI_main()
+			return 0
+		endif
+		if (Nusable < Nrequested)
+			printf "Channel %s: %d dataset(s) without this channel were excluded.\r", channel_ID, Nrequested-Nusable
+		endif
+
+		Wave/T acros = $("root:Brain_Areas:" + brain_area + "_acronyms")
+		String result = CleanupName(av_prefix + "_" + brain_area, 0)
+		if (!ABBA_AverageChannelAcrossMice(usable_list, channel_ID, acros, result))
+			ABBA_processing_GUI_main()
+			return 0
+		endif
+
+		dataset_list = ReplaceString(result + ";", dataset_list, "") + result + ";"
+		ABBA_ProcessChannelDataset(result, channel_ID, brain_area, sort_By, plot_N, layout_name, 1, usable_list)
+	endif
+
+	ABBA_processing_GUI_main()
+	return 1
+End
+
+// Dispatchers called by UserMainChoice after the three small installation edits.
+Function ABBA_process_GUI_doone_disp()
+	SetDataFolder root:
+	NVAR cancel_flag = gCancelFlag
+	
+	SVAR dispChoice=gdispChoice
+   if(SVAR_Exists(dispChoice)!=1)
+	  String/G gdispChoice="Detections and density"
+	  SVAR dispChoice=gdispChoice
+   endif 
+   
+	String analysis_kind = dispChoice
+	Prompt analysis_kind, "Analysis type", popup, "Detections and density;Channel mean"
+	DoPrompt "Choose analysis type", analysis_kind
+	cancel_flag = V_flag
+	dispChoice=analysis_kind
+
+	if (cancel_flag)
+		ABBA_processing_GUI_main()
+	elseif (stringmatch(analysis_kind, "Channel mean"))
+		ABBA_process_GUI_doone_channel()
+	else
+		ABBA_processing_GUI_doone()
+	endif
+End
+
+Function ABBA_process_GUI_domany_disp()
+	SetDataFolder root:
+	NVAR cancel_flag = gCancelFlag
+	
+	SVAR dispChoice=gdispChoice
+   if(SVAR_Exists(dispChoice)!=1)
+	  String/G gdispChoice="Detections and density"
+	  SVAR dispChoice=gdispChoice
+   endif 
+	
+	String analysis_kind = dispChoice
+	Prompt analysis_kind, "Analysis type", popup, "Detections and density;Channel mean"
+	DoPrompt "Choose analysis type", analysis_kind
+	cancel_flag = V_flag
+	dispChoice=analysis_kind
+
+	if (cancel_flag)
+		ABBA_processing_GUI_main()
+	elseif (stringmatch(analysis_kind, "Channel mean"))
+		ABBA_process_GUI_domany_channel()
+	else
+		ABBA_processing_GUI_domany()
+	endif
+End
+
+
+
+Function ABBA_ChannelLoadDiagnostics(dataset_ID, channel_ID)
+	String dataset_ID, channel_ID
+	DFREF saveDFR = GetDataFolderDFR()
+	Variable sideIndex, i, N
+	String side, channelPath, totalPath, legacyBase
+	String wavList, waveName
+	for (sideIndex=0; sideIndex<2; sideIndex+=1)
+		side = StringFromList(sideIndex, "right;left", ";")
+		channelPath = "root:" + dataset_ID + ":" + side + ":channel_mean:" + channel_ID
+		totalPath = "root:" + dataset_ID + ":" + side + ":total_channel_mean:" + channel_ID
+		legacyBase = "root:Dataset_acronyms:" + dataset_ID + "_" + side + "_all"
+		printf "\r=== %s, %s side ===\r", channel_ID, side
+		// 1. Inspect the imported AP-trace folder.
+		if (DataFolderExists(channelPath))
+			SetDataFolder $channelPath
+			wavList = WaveList("*", ";", "")
+			N = ItemsInList(wavList, ";")
+			printf "AP folder wave count: %d\r", N
+			printf "First AP-folder wave: %s\r", StringFromList(0, wavList, ";")
+			// Find the first actual data wave and compare its
+			// original and dropped_nan lengths.
+			for (i=0; i<N; i+=1)
+				waveName = StringFromList(i, wavList, ";")
+				if (stringmatch(waveName, "AP_coord_mm") || stringmatch(waveName, "XWave"))
+					continue
+				endif
+				Wave/Z original = $waveName
+				Wave/Z valid = $("dropped_nan:" + waveName)
+				if (WaveExists(original))
+					printf "First data wave: %s\r", waveName
+					printf "Original point count: %d\r", numpnts(original)
+				endif
+				if (WaveExists(valid))
+					printf "Valid point count: %d\r", numpnts(valid)
+				else
+					printf "No dropped_nan copy found.\r"
+				endif
+				break
+			endfor
+		else
+			printf "AP folder does not exist.\r"
+		endif
+		// 2. Inspect the regional-summary folder.
+		if (DataFolderExists(totalPath))
+			SetDataFolder $totalPath
+			wavList = WaveList("*", ";", "")
+			printf "Total-summary wave count: %d\r", ItemsInList(wavList, ";")
+			printf "First total-summary wave: %s\r", StringFromList(0, wavList, ";")
+		else
+			printf "Total-summary folder does not exist.\r"
+		endif
+		// 3. Compare the first legacy names with total-wave names.
+		if (WaveExists($(legacyBase + "_waves")))
+			Wave/T legacyWaves = $(legacyBase + "_waves")
+			N = min(5, numpnts(legacyWaves))
+			for (i=0; i<N; i+=1)
+				printf "Legacy wave: %s\r", legacyWaves[i]
+				printf "  Matching total wave exists: %d\r", 	WaveExists($(totalPath + ":" + legacyWaves[i]))
+			endfor
+		else
+			printf "Legacy wave index does not exist.\r"
+		endif
+	endfor
+	SetDataFolder saveDFR
+End
+
+
+
+
+
+Function ABBA_MakeCommonChannelAcronyms(acronyms, acrosL, wavesL, acrosR, wavesR, totalL, totalR, outputPath)
+
+	Wave/T acronyms
+	Wave/T acrosL, wavesL
+	Wave/T acrosR, wavesR
+	String totalL, totalR, outputPath
+
+	Make/T/O/N=0 $outputPath
+	Wave/T output = $outputPath
+
+	Variable i
+	Variable count = 0
+	Variable leftIndex, rightIndex
+	String acro
+
+	for (i=0; i<numpnts(acronyms); i+=1)
+		acro = acronyms[i]
+
+		// Look for the acronym in the left-side channel index.
+		FindValue/TEXT=(acro)/TXOP=4/Z acrosL
+		if (V_value == -1)
+			continue
+		endif
+		leftIndex = V_value
+
+		// Look for the same acronym in the right-side index.
+		FindValue/TEXT=(acro)/TXOP=4/Z acrosR
+		if (V_value == -1)
+			continue
+		endif
+		rightIndex = V_value
+
+		// Confirm that both regional summary waves actually exist.
+		if (!WaveExists($(totalL + wavesL[leftIndex])))
+			continue
+		endif
+
+		if (!WaveExists($(totalR + wavesR[rightIndex])))
+			continue
+		endif
+
+		InsertPoints count, 1, output
+		output[count] = acro
+		count += 1
+	endfor
+
+	printf "Channel means: found %d region(s) present bilaterally.\r", 	count
+
+	return count
+End
+

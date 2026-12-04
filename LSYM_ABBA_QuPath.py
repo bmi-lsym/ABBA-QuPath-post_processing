@@ -10,7 +10,9 @@ from qupath.lib.gui.measure import ObservableMeasurementTableData
 import urllib.parse
 import json
 from zipfile import ZipFile
+import re
 
+MEAN_COLUMN_PATTERN = re.compile(r"^[^:]*:\s*Mean$")
 
 
 
@@ -569,7 +571,13 @@ def extract_QuPath_data(df_index, path_prefix):
     
     return idx_files_list, dets_files_list, global_classes_list
 
-
+def simplify_mean_col(col):
+  parts = [p.strip() for p in col.split(":")]
+  if "Mean" in parts:
+    idx = parts.index("Mean")
+    if idx > 0:
+      return f"{parts[idx - 1]}: Mean"
+  return col
 
 def load_csv_data(df_index, swap_pos, classes_list, path_prefix, path_prefix_results, result_filename, df_atlas):
 
@@ -581,9 +589,12 @@ def load_csv_data(df_index, swap_pos, classes_list, path_prefix, path_prefix_res
     swap_cntr=0
     total_dets=0
 
+
     for i in range(df_index.shape[0]):
         if os.path.isfile(path_prefix+df_index.at[i, "Filename"])==True:
             tmp=pd.read_csv(path_prefix+df_index.at[i, "Filename"])
+            #rename the columns with the mean intensity of annotation ROIs
+            tmp = tmp.rename(columns={c: simplify_mean_col(c) for c in tmp.columns})
             #replacing the acronyms in the columns "Name" and "Parent" with the structure names taken from the atlas annotation file
             for j in range(tmp.shape[0]):
                 idx=df_atlas.index[df_atlas["acronym"]==tmp.loc[j,"Name"]].tolist()
@@ -773,7 +784,22 @@ def generate_AP_traces(tree_df, ori_df, column, AP_values, mode, lst):
             
     return df_AP_graphs
  
- 
+
+
+def find_mean_columns(df):
+    #Return QuPath measurement columns named '<prefix>: Mean
+    return [
+        col for col in df.columns
+        if isinstance(col, str) and MEAN_COLUMN_PATTERN.fullmatch(col)
+    ]
+    
+def mean_file_stem(column):
+    #Convert 'Channel 1: Mean' to a filesystem-safe name.
+    prefix = column.rsplit(":", 1)[0].strip()
+    stem = re.sub(r'[\\/:*?"<>|]+', "_", prefix)
+    stem = re.sub(r"\s+", "_", stem)
+    return stem.strip(" .") or "unnamed"
+
     
 def summary_per_ROI(df_list, super_list, classes_list, mode, save_mode, term_flag, target, path_prefix_results, result_filename):
     
@@ -803,6 +829,10 @@ def summary_per_ROI(df_list, super_list, classes_list, mode, save_mode, term_fla
     df_right = df_list[3]
     df_right_tree = df_list[4]
     df_right_collated = df_list[5]
+    
+    mean_cols_left = find_mean_columns(df_left)
+    mean_cols_right = find_mean_columns(df_right)
+
         
     left_dict={}
     right_dict={}
@@ -825,6 +855,10 @@ def summary_per_ROI(df_list, super_list, classes_list, mode, save_mode, term_fla
             right_dict[num_dets_list[i]]=generate_AP_traces(df_right_tree, df_right, num_dets_list[i], AP_coords, 3, lst_right)
             right_dict[dens_list[i]]=generate_AP_traces(df_right_tree, df_right, dens_list[i], AP_coords, 3, lst_right)
             right_concat_dict_dets[num_dets_list[i]]=sum_up_rows(right_dict[num_dets_list[i]])
+        
+        for col in mean_cols_right:
+            right_dict[col] = generate_AP_traces(df_right_tree, df_right, col, AP_coords, 3, lst_right)
+
                           
         df_right_area_vsAP=generate_AP_traces(df_right_tree, df_right, "Area µm^2", AP_coords, 3,  lst_right)
         right_dict["areas_vs_AP"]=df_right_area_vsAP
@@ -863,6 +897,9 @@ def summary_per_ROI(df_list, super_list, classes_list, mode, save_mode, term_fla
                     right_dict[num_dets_list[i]].rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name=det_files[i])
                     right_dict[dens_list[i]].rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name=den_files[i])                
                 df_right_area_vsAP.rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name='Area (µm^2)')
+                for file_number, col in enumerate(mean_cols_right, start=1):
+                    output_stem = ("Mean_" + str(file_number).zfill(2) + "_" + mean_file_stem(col))
+                    right_dict[col].rename(columns={AP_coords: "AP_coord_mm"}).to_excel(writer, sheet_name=output_stem)
                 df_right_dets_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name='Tot. Detections')
                 df_right_area_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name='Tot. area (µm^2)')
                 df_right_dens_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name='Tot. density per mm^2')
@@ -875,7 +912,10 @@ def summary_per_ROI(df_list, super_list, classes_list, mode, save_mode, term_fla
             df_right_dets_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_csv(path_prefix_results+result_filename+"right_data_vsAP_"+target+"_tot_detections.csv")
             df_right_area_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_csv(path_prefix_results+result_filename+"right_data_vsAP_"+target+"_tot_areas.csv")
             df_right_dens_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_csv(path_prefix_results+result_filename+"right_data_vsAP_"+target+"_tot_density.csv")
-            print("\nSaved "+str((cls+3)*2)+" .csv files","\'"+result_filename+"right_data_vsAP_"+target+"*.csv\'","for the data vs AP coordinates.")
+            for file_number, col in enumerate(mean_cols_right, start=1):
+                output_stem = ("Mean_" + str(file_number).zfill(2) + "_" + mean_file_stem(col))
+                right_dict[col].rename(columns={AP_coords: "AP_coord_mm"}).to_csv(path_prefix_results+result_filename+"right_data_vsAP_"+target+"_"+output_stem+ ".csv")
+            print("\nSaved "+str((cls+3)*2+len(mean_cols_right))+" .csv files","\'"+result_filename+"right_data_vsAP_"+target+"*.csv\'","for the data vs AP coordinates.")
 
      
         print("\n\nCalculating the traces vs AP coordinates for the LEFT-side...")
@@ -886,6 +926,9 @@ def summary_per_ROI(df_list, super_list, classes_list, mode, save_mode, term_fla
             left_dict[num_dets_list[i]]=generate_AP_traces(df_left_tree, df_left, num_dets_list[i], AP_coords, 3, lst_left)
             left_dict[dens_list[i]]=generate_AP_traces(df_left_tree, df_left, dens_list[i], AP_coords, 3, lst_left)
             left_concat_dict_dets[num_dets_list[i]]=sum_up_rows(left_dict[num_dets_list[i]])
+            
+        for col in mean_cols_left:
+            left_dict[col] = generate_AP_traces(df_left_tree, df_left, col, AP_coords, 3, lst_left)
                           
         df_left_area_vsAP=generate_AP_traces(df_left_tree, df_left, "Area µm^2", AP_coords, 3,  lst_left)
         left_dict["areas_vs_AP"]=df_left_area_vsAP
@@ -924,9 +967,13 @@ def summary_per_ROI(df_list, super_list, classes_list, mode, save_mode, term_fla
                     left_dict[num_dets_list[i]].rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name=det_files[i])
                     left_dict[dens_list[i]].rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name=den_files[i])                
                 df_left_area_vsAP.rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name='Area (µm^2)')
+                for file_number, col in enumerate(mean_cols_left, start=1):
+                    output_stem = ("Mean_" + str(file_number).zfill(2) + "_" + mean_file_stem(col))
+                    left_dict[col].rename(columns={AP_coords: "AP_coord_mm"}).to_excel(writer, sheet_name=output_stem)
                 df_left_dets_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name='Tot. Detections')
                 df_left_area_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name='Tot. area (µm^2)')
                 df_left_dens_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_excel(writer, sheet_name='Tot. density per mm^2')
+                
                 print("\nSaved the file","\'"+result_filename+"left_data_vsAP_"+target+".xlsx\'","for the data vs AP coordinates.")
         elif save_mode=="csv":
             for i in range(cls+1):
@@ -936,7 +983,10 @@ def summary_per_ROI(df_list, super_list, classes_list, mode, save_mode, term_fla
             df_left_dets_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_csv(path_prefix_results+result_filename+"left_data_vsAP_"+target+"_tot_detections.csv")
             df_left_area_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_csv(path_prefix_results+result_filename+"left_data_vsAP_"+target+"_tot_areas.csv")
             df_left_dens_sum.rename(columns={AP_coords: 'AP_coord_mm'}).to_csv(path_prefix_results+result_filename+"left_data_vsAP_"+target+"_tot_density.csv")
-            print("\nSaved "+str((cls+3)*2)+" .csv files","\'"+result_filename+"left_data_vsAP_"+target+"*.csv\'","for the data vs AP coordinates.")
+            for file_number, col in enumerate(mean_cols_left, start=1):
+                output_stem = ("Mean_" + str(file_number).zfill(2) + "_" + mean_file_stem(col))
+                left_dict[col].rename(columns={AP_coords: "AP_coord_mm"}).to_csv(path_prefix_results+result_filename+"left_data_vsAP_"+target+"_"+output_stem+ ".csv")
+            print("\nSaved "+str((cls+3)*2+len(mean_cols_left))+" .csv files","\'"+result_filename+"left_data_vsAP_"+target+"*.csv\'","for the data vs AP coordinates.")
     
     return left_dict, right_dict
     

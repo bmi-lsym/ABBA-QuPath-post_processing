@@ -4,7 +4,7 @@ Here one can find a package of scripts for quantification of the data which resu
 
 QuPath is an open source bioimage analysis software developed at the University of Edinburgh by Dr. Peter Bankhead and colleagues (https://doi.org/10.1038/s41598-017-17204-5), and can be found at https://qupath.github.io/ 
 
-ABBA is a tool developed at Bioimaging and Optics Platform (BIOP) at EPFL, Lausanne, by Dr. Nicolas Chiaruttini (@NicoKiaru), and can be found at https://github.com/BIOP/ijp-imagetoatlas
+ABBA is a tool developed at Bioimaging and Optics Platform (BIOP) at EPFL, Lausanne, by Dr. Nicolas Chiaruttini (@NicoKiaru), and can be found at https://github.com/BIOP/ijp-imagetoatlas (Chiaruttini et al., Cell Reports 2025; https://doi.org/10.1016/j.celrep.2025.115876)
 
 The description of the ABBA-QuPath atlas registration piplene can be found here: https://biop.github.io/ijp-imagetoatlas/
 
@@ -16,20 +16,22 @@ _Package description_
 Functionality:
 
  - reading the transformed Allen Brain Atlas ROIs and object detection data from a QuPath project(s) 
- - correction for accidental side swaps of detached slice pieces during mounting   
+ - correction for accidental side swaps of detached slice pieces during mounting
+ - quantification of the average intensity of brain area (multiple arbitrary color channels in QuPath)
  - quantification of the number/density of detected objects per brain area (multiple color channels, i.e. QuPath classifications supported)
- - summarizing these quantifications across the atlas hierarchy for the structures of interest and versus the coordinates of slicing axis
+ - summarizing these quantifications across the atlas hierarchy for the structures of interest and versus the AP coordinates of coronal sections
  - visualization of the data at the level of Jupyter notebook
  - averaging of the quantifications across multiple brains and plotting of the individual and average results is currently realized in IgorPro  
  
 Prerequisites:
 
- - installed QuPath (tested with the versions 0.3.2, 0.4.4)
+ - installed QuPath (tested with the versions 0.3.2-0.5.1)
  - installed Python environment including dependency packages (tested using Anaconda3 under Windows, Python 3.7)
  - the brain images were registered to the Allen Brain Atlas using ABBA-QuPath pipeline (see above)
  - transformed atlas ROIs were imported back to QuPath using an "ABBA extension" from BIOP (https://github.com/BIOP/qupath-extension-abba). This import can be evoked by a short script (QuPath_scripts/Load_ABBA_ROIs.groovy). Multiple QuPath projects per brain can be handled. 
  - detections of cells or other objects were done in QuPath (see QuPath_scripts/ for example detection codes)
- - a script QuPath_scripts/pixel_to_Atlas_transform.groovy should be executed on the QuPath project to extract the transformed atlas coordinates of cells (detections) and of the atlas ROI (annotations)
+ - for the average intensities of brain areas, a script QuPath_scripts/Get_ROI_intensity.groovy should be executed on the QuPath project
+ - a script QuPath_scripts/pixel_to_Atlas_transform.groovy (_v6 for QuPath >=0.6.0) should be executed on the QuPath project to extract the transformed atlas coordinates of cells (detections) and of the atlas ROI (annotations)
 
 
 Installation:
